@@ -624,7 +624,7 @@ impl App {
             ui.add_space(6.0);
             ui.hyperlink(env!("CARGO_PKG_REPOSITORY"))
                 .on_hover_text("Opens in your browser");
-            ui.label("MIT License, © 2026 Mingfa Ma");
+            ui.label("MIT License, © 2026 omnine");
             ui.add_space(6.0);
             ui.button("OK").clicked()
         });
