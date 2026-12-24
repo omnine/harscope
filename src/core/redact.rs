@@ -1,6 +1,7 @@
 //! Removes secrets from HAR entries. This is best effort: it recognizes
 //! secrets by where they are, what they are called and what they look like.
 use super::body;
+use super::capture::Capture;
 use regex::{Captures, Regex};
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -20,6 +21,8 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("built-in pattern")
 }
 
+/// Something every pattern below needs. Most text has none of it and is done quickly.
+static SUSPECT: LazyLock<Regex> = LazyLock::new(|| regex(r"[:=]|eyJ|(?i:bearer|basic)"));
 static JWT: LazyLock<Regex> =
     LazyLock::new(|| regex(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*){1,3}"));
 static CREDENTIALS: LazyLock<Regex> =
@@ -359,6 +362,9 @@ fn redact_multipart(text: &str, summary: &mut Summary) -> String {
 
 /// Finds secrets in any text by pattern.
 fn redact_text(text: &str, summary: &mut Summary) -> String {
+    if !SUSPECT.is_match(text) {
+        return text.to_owned();
+    }
     let mut fields = 0;
     let mut tokens = 0;
     let text = PASSWORD_IN_URL.replace_all(text, |c: &Captures| {
@@ -396,6 +402,50 @@ fn redact_text(text: &str, summary: &mut Summary) -> String {
     summary.fields += fields;
     summary.tokens += tokens;
     text.into_owned()
+}
+
+/// Builds a HAR file from the given sessions with their secrets removed.
+pub fn sanitized_har(
+    capture: &Capture,
+    sessions: &[usize],
+    drop_bodies: bool,
+) -> (Vec<u8>, Summary) {
+    let clean = |indexes: &[usize]| {
+        let mut summary = Summary::default();
+        let redact = |index: &usize| {
+            let mut entry = capture.sessions[*index].entry.clone();
+            redact_entry(&mut entry, drop_bodies, &mut summary);
+            entry
+        };
+        let entries: Vec<Value> = indexes.iter().map(redact).collect();
+        (entries, summary)
+    };
+    // Leave some of the processor to everything else that is running.
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
+    let mut summary = Summary::default();
+    let mut entries = Vec::with_capacity(sessions.len());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = sessions
+            .chunks(sessions.len().div_ceil(threads).max(1))
+            .map(|chunk| scope.spawn(move || clean(chunk)))
+            .collect();
+        // In order, so the sessions stay in order too.
+        for worker in workers {
+            let (cleaned, found) = worker.join().expect("redaction does not panic");
+            entries.extend(cleaned);
+            summary.cookies += found.cookies;
+            summary.headers += found.headers;
+            summary.fields += found.fields;
+            summary.tokens += found.tokens;
+            summary.bodies += found.bodies;
+        }
+    });
+    let mut har = capture.to_har(Vec::new());
+    // Page titles are often addresses.
+    sweep(&mut har, &mut summary);
+    har["log"]["entries"] = Value::Array(entries);
+    let bytes = serde_json::to_vec_pretty(&har).expect("a JSON value can always be written");
+    (bytes, summary)
 }
 
 #[cfg(test)]
@@ -546,6 +596,42 @@ mod tests {
         let (once, _) = clean(entry);
         let (twice, _) = clean(once.clone());
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn exports_the_chosen_sessions_and_cleans_pages() {
+        let har = json!({"log": {"pages": [{"title": "https://a.test/?token=HUNTER2"}],
+            "entries": [{"request": {"url": "http://a/"}},
+                {"request": {"url": "http://b/?password=HUNTER2"}}]}});
+        let capture = Capture::parse(har.to_string().as_bytes()).unwrap();
+        let (bytes, summary) = sanitized_har(&capture, &[1], false);
+        assert!(
+            !String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("HUNTER2")
+        );
+        assert_eq!(summary.fields, 2);
+        let again = Capture::parse(&bytes).unwrap();
+        assert_eq!(again.sessions.len(), 1);
+        assert_eq!(again.sessions[0].host, "b");
+        // The capture itself is untouched.
+        assert!(capture.sessions[1].url.contains("HUNTER2"));
+    }
+
+    #[test]
+    fn many_sessions_stay_in_order() {
+        let entries: Vec<Value> = (0..50)
+            .map(|i| json!({"request": {"url": format!("http://a/{i}?token=x{i}")}}))
+            .collect();
+        let har = json!({"log": {"entries": entries}});
+        let capture = Capture::parse(har.to_string().as_bytes()).unwrap();
+        let all: Vec<usize> = (0..50).collect();
+        let (bytes, summary) = sanitized_har(&capture, &all, false);
+        assert_eq!(summary.fields, 50);
+        for (i, s) in Capture::parse(&bytes).unwrap().sessions.iter().enumerate() {
+            assert_eq!(s.url, format!("http://a/{i}?token=[REDACTED]"));
+        }
+        assert_eq!(sanitized_har(&capture, &[], false).1, Summary::default());
     }
 
     #[test]

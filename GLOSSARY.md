@@ -1,4 +1,4 @@
-# HAR Viewer
+# HarScope
 
 A desktop tool for inspecting HTTP traffic that was recorded earlier and saved as a HAR file.
 

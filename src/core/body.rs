@@ -64,6 +64,37 @@ pub fn encode_form(text: &str) -> String {
     out
 }
 
+/// Splits `a=1&b=2` and decodes both sides.
+pub fn parse_form(text: &str) -> Vec<(String, String)> {
+    let decode = |part: &str| {
+        let bytes = part.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .filter(|_| bytes[i] == b'%')
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            match hex {
+                Some(byte) => {
+                    out.push(byte);
+                    i += 2;
+                }
+                None if bytes[i] == b'+' => out.push(b' '),
+                None => out.push(bytes[i]),
+            }
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    text.split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.split_once('=').unwrap_or((part, "")))
+        .map(|(name, value)| (decode(name), decode(value)))
+        .collect()
+}
+
 impl Body {
     /// The body as text, or `None` when it looks binary.
     pub fn as_text(&self) -> Option<Cow<'_, str>> {
@@ -185,6 +216,13 @@ mod tests {
         let entry = json!({"request": {"postData": {"params": [
             {"name": "a b", "value": "1&2"}, {"name": "é", "value": ""}]}}});
         assert_eq!(request_body(&entry).bytes, b"a+b=1%262&%C3%A9=");
+    }
+
+    #[test]
+    fn parses_forms() {
+        let form = parse_form("a+b=1%262&%C3%A9=&odd=100%&x");
+        let expected = [("a b", "1&2"), ("é", ""), ("odd", "100%"), ("x", "")];
+        assert_eq!(form, expected.map(|(n, v)| (n.to_owned(), v.to_owned())));
     }
 
     #[test]
