@@ -313,3 +313,18 @@ fn removed_sessions_leave_the_list_while_the_filter_is_invalid() {
     h.state_mut().undo();
     assert_eq!(listed(&h), [1, 2, 4]);
 }
+
+#[test]
+fn about_shows_the_version() {
+    let mut h = harness();
+    h.get_by_label("Help").click();
+    h.run();
+    h.get_by_label("About HarScope").click();
+    h.run();
+    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+    assert!(h.query_by_label(&version).is_some());
+    shot(&mut h, "about");
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.query_by_label(&version).is_none());
+}

@@ -151,6 +151,7 @@ pub struct App {
     message: String,
     error: Option<String>,
     show_warnings: bool,
+    show_about: bool,
     /// Bring the current session into view in the next frame.
     reveal: bool,
     inspector: inspector::Inspector,
@@ -183,6 +184,7 @@ impl App {
             message: String::new(),
             error: None,
             show_warnings: false,
+            show_about: false,
             reveal: false,
             inspector: Default::default(),
             export: None,
@@ -484,7 +486,7 @@ impl App {
         if pressed(Modifiers::NONE, Key::F3) {
             self.step_find(true);
         }
-        let busy = self.error.is_some() || self.export.is_some();
+        let busy = self.error.is_some() || self.export.is_some() || self.show_about;
         if ctx.egui_wants_keyboard_input() || busy {
             return;
         }
@@ -601,7 +603,34 @@ impl App {
                     }
                 }
             });
+            ui.menu_button("Help", |ui| {
+                if item(ui, true, "About HarScope", "") {
+                    self.show_about = true;
+                }
+            });
         });
+    }
+
+    fn about(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::unique("about")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("HarScope");
+            ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
+            ui.add_space(6.0);
+            ui.label("An offline viewer for HAR captures. Nothing you open leaves this computer.");
+            ui.add_space(6.0);
+            ui.hyperlink(env!("CARGO_PKG_REPOSITORY"))
+                .on_hover_text("Opens in your browser");
+            ui.label("MIT License, © 2026 Mingfa Ma");
+            ui.add_space(6.0);
+            ui.button("OK").clicked()
+        });
+        if modal.inner || modal.should_close() {
+            self.show_about = false;
+        }
     }
 
     fn find_bar(&mut self, ui: &mut egui::Ui) {
@@ -821,6 +850,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.left_side(ui));
         egui::CentralPanel::default().show(ui, |ui| self.right_side(ui));
         self.windows(&ctx);
+        self.about(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -829,8 +859,11 @@ impl eframe::App for App {
 }
 
 fn item(ui: &mut egui::Ui, enabled: bool, label: &str, shortcut: &str) -> bool {
-    ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut))
-        .clicked()
+    let mut button = egui::Button::new(label);
+    if !shortcut.is_empty() {
+        button = button.shortcut_text(shortcut);
+    }
+    ui.add_enabled(enabled, button).clicked()
 }
 
 fn copy_menu(ui: &mut egui::Ui, enabled: bool) -> Option<Action> {

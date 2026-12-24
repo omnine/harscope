@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Offline desktop viewer for HAR captures, with a Fiddler-style workflow"
 license = "MIT"
+repository = "https://github.com/omnine/harscope"
 
 [dependencies]
 base64 = "0.23.1"
