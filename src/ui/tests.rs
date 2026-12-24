@@ -293,3 +293,23 @@ fn the_export_dialog_reports_what_it_redacted() {
     h.run();
     assert!(h.state().export.is_none());
 }
+
+#[test]
+fn removed_sessions_leave_the_list_while_the_filter_is_invalid() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().filter.host = "cdn".into();
+    h.state_mut().refresh();
+    h.state_mut().filter.query = TextQuery {
+        text: "(".into(),
+        regex: true,
+        ..Default::default()
+    };
+    h.state_mut().refresh();
+    h.state_mut().opened.as_mut().unwrap().select_only(1);
+    h.state_mut().apply(Action::RemoveSelected, &ctx);
+    assert_eq!(listed(&h), [2, 4]);
+    assert!(!h.state().filter_error.is_empty());
+    h.state_mut().undo();
+    assert_eq!(listed(&h), [1, 2, 4]);
+}

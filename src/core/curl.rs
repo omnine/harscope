@@ -1,7 +1,9 @@
 //! Turns a HAR entry into a cURL command.
 use super::body;
 use super::capture::pairs;
+use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shell {
@@ -10,7 +12,75 @@ pub enum Shell {
     Cmd,
 }
 
-pub fn command(entry: &Value, shell: Shell) -> String {
+pub struct Curl {
+    pub text: String,
+    /// What the user should know before running it.
+    pub notes: Vec<&'static str>,
+}
+
+const FILES: &str = "It uploads files by name, so put them in the current folder first";
+const LINE_ENDS: &str = "The line ends in the body differ from the original, use bash to keep them";
+
+/// A field of a form that is sent as multipart/form-data.
+struct Part {
+    name: String,
+    file: Option<String>,
+    mime: Option<String>,
+    value: String,
+}
+
+impl Part {
+    fn argument(&self) -> (&'static str, String) {
+        let quoted = |text: &str| format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""));
+        let mime = self
+            .mime
+            .as_ref()
+            .map_or(String::new(), |m| format!(";type={m}"));
+        match &self.file {
+            Some(file) if file.contains([',', ';', '"']) => {
+                ("-F", format!("{}=@{}{mime}", self.name, quoted(file)))
+            }
+            Some(file) => ("-F", format!("{}=@{file}{mime}", self.name)),
+            None if self.mime.is_some() => {
+                ("-F", format!("{}={}{mime}", self.name, quoted(&self.value)))
+            }
+            None => ("--form-string", format!("{}={}", self.name, self.value)),
+        }
+    }
+}
+
+/// Splits a multipart body. `None` when it cannot be written as form arguments.
+fn split_multipart(text: &str) -> Option<Vec<Part>> {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)[;\s]name="([^"]*)""#).unwrap());
+    static FILE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)[;\s]filename="([^"]*)""#).unwrap());
+    static MIME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?im)^content-type:[ \t]*([^\r\n]+)").unwrap());
+    let boundary = text.lines().next().filter(|line| line.starts_with("--"))?;
+    let find = |regex: &Regex, head: &str| regex.captures(head).map(|c| c[1].to_owned());
+    let mut parts = Vec::new();
+    for part in text
+        .strip_prefix(boundary)?
+        .split(&format!("\r\n{boundary}"))
+    {
+        if part.starts_with("--") {
+            return Some(parts);
+        }
+        let (head, value) = part.strip_prefix("\r\n")?.split_once("\r\n\r\n")?;
+        parts.push(Part {
+            // cURL takes everything up to the first equals sign as the name.
+            name: find(&NAME, head).filter(|name| !name.contains('='))?,
+            file: find(&FILE, head),
+            mime: find(&MIME, head),
+            value: value.to_owned(),
+        });
+    }
+    // The end is missing.
+    None
+}
+
+pub fn command(entry: &Value, shell: Shell) -> Curl {
     let request = &entry["request"];
     let url = request["url"].as_str().unwrap_or_default();
     let method = request["method"]
@@ -21,10 +91,39 @@ pub fn command(entry: &Value, shell: Shell) -> String {
     let post = &request["postData"];
     let mime = post["mimeType"].as_str().unwrap_or_default();
     let has_text = post["text"].as_str().is_some_and(|t| !t.is_empty());
-    let params = post["params"].as_array().filter(|p| !p.is_empty());
-    let multipart = params.filter(|_| !has_text && mime.starts_with("multipart/form-data"));
+    let is_form = mime.to_ascii_lowercase().starts_with("multipart/form-data");
+    let multipart: Option<Vec<Part>> = if !is_form {
+        None
+    } else if !has_text {
+        let params = post["params"].as_array().filter(|p| !p.is_empty());
+        params.map(|params| {
+            let text = |value: &Value| value.as_str().map(str::to_owned);
+            let part = |param: &Value| Part {
+                name: text(&param["name"]).unwrap_or_default(),
+                file: text(&param["fileName"]),
+                mime: None,
+                value: text(&param["value"]).unwrap_or_default(),
+            };
+            params.iter().map(part).collect()
+        })
+    } else if shell == Shell::Cmd {
+        // The command prompt cannot pass on the line ends that such a body needs.
+        split_multipart(post["text"].as_str().unwrap_or_default())
+    } else {
+        None
+    };
     let data = String::from_utf8_lossy(&body::request_body(entry).bytes).into_owned();
     let has_data = multipart.is_none() && !data.is_empty();
+
+    let mut notes = Vec::new();
+    let parts = multipart.as_deref().unwrap_or_default();
+    if parts.iter().any(|part| part.file.is_some()) {
+        notes.push(FILES);
+    }
+    let sent = |part: &Part| part.file.is_none() && part.value.contains("\r\n");
+    if shell == Shell::Cmd && (parts.iter().any(sent) || (has_data && data.contains("\r\n"))) {
+        notes.push(LINE_ENDS);
+    }
 
     let mut args: Vec<(&str, String)> = vec![("", url.to_owned())];
     if url.contains(['[', ']', '{', '}']) {
@@ -76,16 +175,7 @@ pub fn command(entry: &Value, shell: Shell) -> String {
         }
         args.push(("--data-raw", data));
     }
-    for param in multipart.into_iter().flatten() {
-        let name = param["name"].as_str().unwrap_or_default();
-        match param["fileName"].as_str() {
-            Some(file) => args.push(("-F", format!("{name}=@{file}"))),
-            None => args.push((
-                "--form-string",
-                format!("{name}={}", param["value"].as_str().unwrap_or_default()),
-            )),
-        }
-    }
+    args.extend(parts.iter().map(Part::argument));
 
     let separator = match shell {
         Shell::Bash => " \\\n  ",
@@ -99,7 +189,10 @@ pub fn command(entry: &Value, shell: Shell) -> String {
             _ => format!("{flag} {}", quote(&value, shell)),
         })
         .collect();
-    format!("curl {}", args.join(separator))
+    Curl {
+        text: format!("curl {}", args.join(separator)),
+        notes,
+    }
 }
 
 fn quote(text: &str, shell: Shell) -> String {
@@ -149,7 +242,9 @@ mod tests {
     use serde_json::json;
 
     fn bash(request: Value) -> String {
-        command(&json!({ "request": request }), Shell::Bash).replace(" \\\n  ", " ")
+        command(&json!({ "request": request }), Shell::Bash)
+            .text
+            .replace(" \\\n  ", " ")
     }
 
     #[test]
@@ -209,5 +304,48 @@ mod tests {
         assert_eq!(quote_cmd(r#"{"a":"x\n"}"#), r#"^"{\^"a\^":\^"x\n\^"}^""#);
         assert_eq!(quote_cmd(r"C:\dir\"), r#"^"C:\dir\\^""#);
         assert_eq!(quote_cmd(r#"\""#), r#"^"\\\^"^""#);
+    }
+
+    #[test]
+    fn cmd_multipart_uses_form_arguments() {
+        let entry = json!({"request": {"method": "POST", "url": "http://a/",
+            "headers": [{"name": "Content-Type", "value": "multipart/form-data; boundary=X"}],
+            "postData": {"mimeType": "multipart/form-data; boundary=X", "text":
+                "--X\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--X\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n@2\r\n--X--\r\n"}}});
+        assert_eq!(
+            command(&entry, Shell::Cmd).text.replace(" ^\r\n  ", " "),
+            "curl ^\"http://a/^\" --form-string ^\"a=1^\" --form-string ^\"b=@2^\""
+        );
+        assert!(
+            command(&entry, Shell::Bash)
+                .text
+                .contains("--data-raw '--X\r\n")
+        );
+    }
+
+    #[test]
+    fn notes_what_cannot_be_reproduced() {
+        let notes = |mime: &str, text: &str, shell| {
+            let post = json!({"mimeType": mime, "text": text});
+            command(
+                &json!({"request": {"method": "POST", "url": "http://a/", "postData": post}}),
+                shell,
+            )
+            .notes
+        };
+        let file = "--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n--X--\r\n";
+        assert_eq!(
+            notes("multipart/form-data; boundary=X", file, Shell::Cmd),
+            [FILES]
+        );
+        assert!(notes("multipart/form-data; boundary=X", file, Shell::Bash).is_empty());
+        assert_eq!(notes("text/plain", "a\r\nb", Shell::Cmd), [LINE_ENDS]);
+        assert!(notes("text/plain", "a\nb", Shell::Cmd).is_empty());
+        // Cut off, so it is sent as text.
+        let cut = file.trim_end_matches("--X--\r\n");
+        assert_eq!(
+            notes("multipart/form-data; boundary=X", cut, Shell::Cmd),
+            [LINE_ENDS]
+        );
     }
 }

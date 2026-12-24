@@ -142,6 +142,8 @@ pub struct App {
     sort: (Column, bool),
     filter: Filter,
     filter_error: String,
+    /// The last filter that could be applied. Used while the current one is invalid.
+    valid_filter: Filter,
     /// When to apply the changed filter.
     filter_due: Option<f64>,
     find: Find,
@@ -174,6 +176,7 @@ impl App {
             sort: (Column::Number, true),
             filter: Filter::default(),
             filter_error: String::new(),
+            valid_filter: Filter::default(),
             filter_due: None,
             find: Find::default(),
             command: String::new(),
@@ -241,6 +244,7 @@ impl App {
         self.export = None;
         self.filter = Filter::default();
         self.filter_error.clear();
+        self.valid_filter = Filter::default();
         self.filter_due = None;
         self.find = Find::default();
         self.message.clear();
@@ -251,24 +255,30 @@ impl App {
     fn refresh(&mut self) {
         self.filter_due = None;
         let Some(o) = &mut self.opened else { return };
-        match self.filter.apply(&o.capture.sessions) {
-            Ok(mut visible) => {
-                visible.retain(|i| !o.removed[*i]);
-                let (column, ascending) = self.sort;
-                let sessions = &o.capture.sessions;
-                visible.sort_by(|a, b| {
-                    let order = column.compare(&sessions[*a], &sessions[*b]);
-                    if ascending { order } else { order.reverse() }
-                });
-                let listed: BTreeSet<usize> = visible.iter().copied().collect();
-                o.selected.retain(|i| listed.contains(i));
-                o.current = o.current.filter(|i| listed.contains(i));
-                o.anchor = o.anchor.filter(|i| listed.contains(i));
-                o.visible = visible;
+        let sessions = &o.capture.sessions;
+        let mut visible = match self.filter.apply(sessions) {
+            Ok(visible) => {
                 self.filter_error.clear();
+                self.valid_filter = self.filter.clone();
+                visible
             }
-            Err(why) => self.filter_error = why,
-        }
+            // Removing and sorting must still work.
+            Err(why) => {
+                self.filter_error = why;
+                self.valid_filter.apply(sessions).unwrap_or_default()
+            }
+        };
+        visible.retain(|i| !o.removed[*i]);
+        let (column, ascending) = self.sort;
+        visible.sort_by(|a, b| {
+            let order = column.compare(&sessions[*a], &sessions[*b]);
+            if ascending { order } else { order.reverse() }
+        });
+        let listed: BTreeSet<usize> = visible.iter().copied().collect();
+        o.selected.retain(|i| listed.contains(i));
+        o.current = o.current.filter(|i| listed.contains(i));
+        o.anchor = o.anchor.filter(|i| listed.contains(i));
+        o.visible = visible;
     }
 
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
@@ -319,29 +329,34 @@ impl App {
                 self.message = format!("Copied {} URL(s)", urls.len());
             }
             Action::CopyCurl { shell, sanitized } => {
+                let mut notes = BTreeSet::new();
                 let commands: Vec<String> = o
                     .selected
                     .iter()
                     .map(|i| {
                         let entry = &o.capture.sessions[*i].entry;
-                        if sanitized {
+                        let curl = if sanitized {
                             let mut entry = entry.clone();
                             redact::redact_entry(&mut entry, false, &mut Default::default());
                             curl::command(&entry, shell)
                         } else {
                             curl::command(entry, shell)
-                        }
+                        };
+                        notes.extend(curl.notes);
+                        curl.text
                     })
                     .collect();
                 ctx.copy_text(commands.join("\n"));
+                let count = commands.len();
                 self.message = if sanitized {
-                    format!("Copied {} sanitized cURL command(s)", commands.len())
+                    format!("Copied {count} sanitized cURL command(s)")
                 } else {
-                    format!(
-                        "Copied {} cURL command(s), secrets included",
-                        commands.len()
-                    )
+                    format!("Copied {count} cURL command(s), secrets included")
                 };
+                for note in notes {
+                    self.message.push_str(". ");
+                    self.message.push_str(note);
+                }
             }
         }
     }

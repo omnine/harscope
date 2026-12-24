@@ -1,5 +1,6 @@
 //! Reads HAR files into a [`Capture`] made of [`Session`]s.
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Kind {
@@ -153,16 +154,17 @@ impl Capture {
     pub fn parse(bytes: &[u8]) -> Result<Capture, String> {
         let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
         let mut warnings = Vec::new();
-        let mut root: Value = match std::str::from_utf8(bytes) {
-            Ok(text) => serde_json::from_str(text),
-            Err(_) => {
-                warnings.push(
-                    "The file is not valid UTF-8. Unreadable characters were replaced.".to_owned(),
-                );
-                serde_json::from_str(&String::from_utf8_lossy(bytes))
-            }
+        let text = String::from_utf8_lossy(bytes);
+        if matches!(text, Cow::Owned(_)) {
+            warnings.push(
+                "The file is not valid UTF-8. Unreadable characters were replaced.".to_owned(),
+            );
         }
-        .map_err(|e| format!("This file is not valid JSON: {e}"))?;
+        let (mut root, repaired) =
+            parse_json(&text).map_err(|e| format!("This file is not valid JSON: {e}"))?;
+        if repaired {
+            warnings.push("Some text has broken characters, which were replaced.".to_owned());
+        }
 
         let entries = match root.get_mut("log").and_then(|log| log.get_mut("entries")) {
             Some(Value::Array(entries)) => std::mem::take(entries),
@@ -188,6 +190,51 @@ impl Capture {
         root["log"]["entries"] = Value::Array(entries);
         root
     }
+}
+
+/// Parses JSON, also when it has halves of characters such as `\ud83d`, which tools
+/// write when they cut text in the middle of an emoji. Returns whether it had any.
+pub fn parse_json(text: &str) -> serde_json::Result<(Value, bool)> {
+    match serde_json::from_str(text) {
+        Ok(value) => Ok((value, false)),
+        Err(error) => match repair_surrogates(text) {
+            Some(repaired) => Ok((serde_json::from_str(&repaired)?, true)),
+            None => Err(error),
+        },
+    }
+}
+
+fn repair_surrogates(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let escape = |at: usize| {
+        let hex = bytes.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        match escape(at) {
+            Some(0xD800..=0xDBFF) if matches!(escape(at + 6), Some(0xDC00..=0xDFFF)) => at += 12,
+            Some(0xD800..=0xDFFF) => {
+                out.push_str(&text[copied..at]);
+                out.push_str("\\uFFFD");
+                at += 6;
+                copied = at;
+            }
+            // Skips the second of two backslashes too.
+            _ => at += 2,
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
 }
 
 fn read_entry(number: usize, entry: Value) -> Result<Session, String> {
@@ -452,5 +499,25 @@ mod tests {
     fn tls_time_is_not_counted_twice() {
         let phases = read_phases(&json!({"connect": 50, "ssl": 30, "dns": -1, "wait": 5}));
         assert_eq!(phases, [0.0, 0.0, 20.0, 30.0, 0.0, 5.0, 0.0]);
+    }
+
+    #[test]
+    fn opens_files_with_half_an_emoji() {
+        let har = |title: &str| {
+            format!(
+                r#"{{"log":{{"entries":[{{"request":{{"url":"http://a/"}},"_t":"{title}"}}]}}}}"#
+            )
+        };
+        let title = |text: &str| {
+            let capture = Capture::parse(har(text).as_bytes()).unwrap();
+            let title = capture.sessions[0].entry["_t"].as_str().unwrap().to_owned();
+            (title, capture.warnings.len())
+        };
+        assert_eq!(title(r"a\ud83d"), ("a\u{FFFD}".to_owned(), 1));
+        assert_eq!(title(r"\uDE00b"), ("\u{FFFD}b".to_owned(), 1));
+        assert_eq!(title(r"\ud83d\ud83d\ude00"), ("\u{FFFD}😀".to_owned(), 1));
+        // Whole ones, and escaped backslashes, are left alone.
+        assert_eq!(title(r"\ud83d\ude00"), ("😀".to_owned(), 0));
+        assert_eq!(title(r"\\ud83d \ud83d"), ("\\ud83d \u{FFFD}".to_owned(), 1));
     }
 }

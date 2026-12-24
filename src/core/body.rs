@@ -120,13 +120,8 @@ impl Body {
         if !text.starts_with(['{', '[']) {
             return None;
         }
-        let mut out = Vec::new();
-        let mut from = serde_json::Deserializer::from_str(text);
-        // Transcoding keeps duplicate keys and does not build a tree.
-        let mut to = serde_json::Serializer::pretty(&mut out);
-        serde_transcode(&mut from, &mut to)?;
-        from.end().ok()?;
-        String::from_utf8(out).ok()
+        serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
+        Some(indent_json(text))
     }
 
     pub fn is_image(&self) -> bool {
@@ -159,13 +154,62 @@ impl Body {
     }
 }
 
-fn serde_transcode(
-    from: &mut serde_json::Deserializer<serde_json::de::StrRead<'_>>,
-    to: &mut serde_json::Serializer<&mut Vec<u8>, serde_json::ser::PrettyFormatter<'_>>,
-) -> Option<()> {
-    use serde::{Deserialize, Serialize};
-    let value = Value::deserialize(from).ok()?;
-    value.serialize(to).ok()
+/// Lays out valid JSON. Works on the text itself, so that repeated names and
+/// long numbers are shown as they were sent.
+fn indent_json(text: &str) -> String {
+    fn new_line(out: &mut String, depth: usize) {
+        out.push('\n');
+        out.extend(std::iter::repeat_n("  ", depth));
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut depth = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        at += 1;
+        match bytes[start] {
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            b'"' => {
+                while bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+                let raw = &text[start..at];
+                // Show \u00e9 as é. Halves of characters stay as they are.
+                let decoded = serde_json::from_str::<String>(raw)
+                    .ok()
+                    .filter(|_| raw.contains('\\'))
+                    .and_then(|s| serde_json::to_string(&s).ok());
+                out.push_str(decoded.as_deref().unwrap_or(raw));
+            }
+            open @ (b'{' | b'[') => {
+                out.push(open as char);
+                while bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                if matches!(bytes[at], b'}' | b']') {
+                    out.push(bytes[at] as char);
+                    at += 1;
+                } else {
+                    depth += 1;
+                    new_line(&mut out, depth);
+                }
+            }
+            close @ (b'}' | b']') => {
+                depth -= 1;
+                new_line(&mut out, depth);
+                out.push(close as char);
+            }
+            b',' => {
+                out.push(',');
+                new_line(&mut out, depth);
+            }
+            b':' => out.push_str(": "),
+            other => out.push(other as char),
+        }
+    }
+    out
 }
 
 /// Splits text into display lines, breaking very long ones so that minified
@@ -277,5 +321,26 @@ mod tests {
         assert_eq!(lines[..2], ["a", ""]);
         assert_eq!(lines[2..5].concat(), "é".repeat(500));
         assert_eq!(lines[5], "end");
+    }
+
+    #[test]
+    fn json_view_shows_what_was_sent() {
+        let pretty = |text: &str| {
+            Body {
+                bytes: text.into(),
+                mime: String::new(),
+            }
+            .pretty_json()
+            .unwrap()
+        };
+        assert_eq!(pretty(r#"{"a":1,"a":2}"#), "{\n  \"a\": 1,\n  \"a\": 2\n}");
+        assert_eq!(
+            pretty("[123456789012345678901234567890,1.10]"),
+            "[\n  123456789012345678901234567890,\n  1.10\n]"
+        );
+        assert_eq!(
+            pretty(r#"[ {} , [ ], "{,:\"\u00e9", "\ud83d", true]"#),
+            "[\n  {},\n  [],\n  \"{,:\\\"é\",\n  \"\\ud83d\",\n  true\n]"
+        );
     }
 }

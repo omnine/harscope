@@ -1,7 +1,7 @@
 //! Removes secrets from HAR entries. This is best effort: it recognizes
 //! secrets by where they are, what they are called and what they look like.
 use super::body;
-use super::capture::Capture;
+use super::capture::{Capture, parse_json};
 use regex::{Captures, Regex};
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -37,6 +37,10 @@ static JSON_FIELD: LazyLock<Regex> = LazyLock::new(|| {
 static PAIR: LazyLock<Regex> =
     LazyLock::new(|| regex(r#"(^|[?&;#\s"'])([\w.\-\[\]%]{1,64})=([^&\s"'<>;#\\]+)"#));
 static PASSWORD_IN_URL: LazyLock<Regex> = LazyLock::new(|| regex(r#"(\w://)[^/\s"'@?#]+@"#));
+/// Text that is a form from start to end.
+static FORM: LazyLock<Regex> = LazyLock::new(|| regex(r"^[\w.\-\[\]%+]+=\S*$"));
+/// Text that is an address from start to end.
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| regex(r"^(?:[A-Za-z][\w+.\-]*://|[/?])\S*$"));
 static PART_NAME: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?i)\bname="?([^";\r\n]+)"#));
 
 /// Whether a field with this name is likely to hold a secret.
@@ -93,11 +97,18 @@ pub fn is_secret_name(name: &str) -> bool {
 
 /// Redacts any HAR value that is not an entry, such as the list of pages.
 pub fn sweep(value: &mut Value, summary: &mut Summary) {
-    match value {
-        Value::String(text) => *text = redact_text(text, summary),
-        Value::Array(items) => items.iter_mut().for_each(|item| sweep(item, summary)),
-        Value::Object(map) => map.values_mut().for_each(|item| sweep(item, summary)),
-        _ => {}
+    redact_json(value, false, summary);
+}
+
+/// Redacts the fields of a HAR object, except for those that are handled elsewhere.
+fn sweep_fields(object: Option<&mut Value>, handled: &[&str], summary: &mut Summary) {
+    let fields = object.and_then(Value::as_object_mut).into_iter().flatten();
+    for (key, value) in fields.filter(|(key, _)| !handled.contains(&key.as_str())) {
+        if let ("url" | "redirectURL", Value::String(text)) = (key.as_str(), &mut *value) {
+            *text = redact_text(&redact_address(text, summary), summary);
+        } else {
+            redact_json(value, is_secret_name(key), summary);
+        }
     }
 }
 
@@ -165,25 +176,15 @@ pub fn redact_entry(entry: &mut Value, drop_bodies: bool, summary: &mut Summary)
             }
         });
     }
-    // Everything else: addresses, call stacks, custom fields. Large bodies were done above.
-    if let Some(map) = entry.as_object_mut() {
-        for (key, value) in map {
-            match key.as_str() {
-                "request" | "response" => {
-                    for (key, value) in value.as_object_mut().into_iter().flatten() {
-                        if !matches!(
-                            key.as_str(),
-                            "postData" | "content" | "cookies" | "headers" | "queryString"
-                        ) {
-                            sweep(value, summary);
-                        }
-                    }
-                }
-                "_webSocketMessages" => {}
-                _ => sweep(value, summary),
-            }
-        }
-    }
+    // Everything else: addresses, call stacks, custom fields.
+    const MESSAGE: [&str; 5] = ["postData", "content", "cookies", "headers", "queryString"];
+    const BODY: [&str; 2] = ["text", "params"];
+    sweep_fields(entry.pointer_mut("/request/postData"), &BODY, summary);
+    sweep_fields(entry.pointer_mut("/response/content"), &BODY, summary);
+    sweep_fields(entry.get_mut("request"), &MESSAGE, summary);
+    sweep_fields(entry.get_mut("response"), &MESSAGE, summary);
+    let handled = ["request", "response", "_webSocketMessages"];
+    sweep_fields(Some(entry), &handled, summary);
 }
 
 fn each(parent: &mut Value, key: &str, action: impl FnMut(&mut Value)) {
@@ -241,6 +242,9 @@ fn redact_header(header: &mut Value, summary: &mut Summary) {
                 summary.headers += 1;
             }
         }
+        "referer" | "location" | "content-location" => {
+            *value = redact_text(&redact_address(value, summary), summary);
+        }
         _ => *value = redact_text(value, summary),
     }
 }
@@ -284,7 +288,7 @@ fn redact_content(content: &mut Value, summary: &mut Summary) {
 
 fn redact_body(text: &str, mime: &str, summary: &mut Summary) -> String {
     if text.trim_start().starts_with(['{', '['])
-        && let Ok(mut json) = serde_json::from_str::<Value>(text)
+        && let Ok((mut json, _)) = parse_json(text)
     {
         let before = summary.clone();
         redact_json(&mut json, false, summary);
@@ -298,19 +302,28 @@ fn redact_body(text: &str, mime: &str, summary: &mut Summary) -> String {
     if mime.to_ascii_lowercase().starts_with("multipart/") || text.starts_with("--") {
         return redact_multipart(text, summary);
     }
+    if mime.to_ascii_lowercase().contains("urlencoded") {
+        return redact_text(&redact_pairs(text, &['&'], summary), summary);
+    }
     redact_text(text, summary)
 }
 
 fn redact_json(value: &mut Value, secret: bool, summary: &mut Summary) {
     match value {
         Value::Object(map) => {
-            // Lists of {"name": "password", "value": "..."} are common.
-            let named_secret = map
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(is_secret_name);
+            // Lists of {"name": "password", "value": "..."} are common, also with "key".
+            let is = |key: &str, what: &str| key.eq_ignore_ascii_case(what);
+            let has_value = map.keys().any(|key| is(key, "value"));
+            let labels = map
+                .iter()
+                .filter(|(key, _)| is(key, "name") || is(key, "key"));
+            let named_secret = labels
+                .filter_map(|(_, label)| label.as_str())
+                .any(is_secret_name);
             for (key, item) in map {
-                let secret = secret || is_secret_name(key) || (named_secret && key == "value");
+                let label = has_value && is(key, "key") && item.as_str().is_some_and(is_label);
+                let secret =
+                    secret || (is_secret_name(key) && !label) || (named_secret && is(key, "value"));
                 redact_json(item, secret, summary);
             }
         }
@@ -322,6 +335,58 @@ fn redact_json(value: &mut Value, secret: bool, summary: &mut Summary) {
         }
         Value::String(text) => *text = redact_body(text, "", summary),
         _ => {}
+    }
+}
+
+/// Whether text next to a value reads like its name, rather than like a secret key.
+fn is_label(text: &str) -> bool {
+    text.len() <= 40
+        && text
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '_' | '-' | '.' | ' '))
+}
+
+/// Redacts `name=value` pairs up to the next separator, whatever is in the value.
+fn redact_pairs(text: &str, separators: &[char], summary: &mut Summary) -> String {
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive(separators) {
+        let pair = part.strip_suffix(separators).unwrap_or(part);
+        let mut start = 0;
+        // Some servers separate with semicolons. Those can also belong to the value,
+        // so a secret always goes up to the end.
+        let secret = pair.split_inclusive([';', '?']).find_map(|piece| {
+            let value = piece.find('=').map(|at| start + at + 1);
+            start += piece.len();
+            let (name, _) = piece.split_once('=')?;
+            value.filter(|_| is_secret_name(name))
+        });
+        match secret.filter(|at| !pair[*at..].is_empty() && &pair[*at..] != MARK) {
+            Some(at) => {
+                summary.fields += 1;
+                out.push_str(&pair[..at]);
+                out.push_str(MARK);
+                out.push_str(&part[pair.len()..]);
+            }
+            None => out.push_str(part),
+        }
+    }
+    out
+}
+
+/// Redacts the password and the parameters of an address.
+fn redact_address(text: &str, summary: &mut Summary) -> String {
+    let start = text.find("://").map_or(0, |at| at + 3);
+    let end = text[start..]
+        .find(['/', '?', '#'])
+        .map_or(text.len(), |at| start + at);
+    let (authority, rest) = (&text[start..end], &text[end..]);
+    let rest = redact_pairs(rest, &['&', '#'], summary);
+    match authority.rsplit_once('@') {
+        Some((user, host)) if start > 0 && user != MARK => {
+            summary.fields += 1;
+            format!("{}{MARK}@{host}{rest}", &text[..start])
+        }
+        _ => format!("{}{rest}", &text[..end]),
     }
 }
 
@@ -365,6 +430,14 @@ fn redact_text(text: &str, summary: &mut Summary) -> String {
     if !SUSPECT.is_match(text) {
         return text.to_owned();
     }
+    let whole = if ADDRESS.is_match(text) {
+        redact_address(text, summary)
+    } else if FORM.is_match(text) {
+        redact_pairs(text, &['&'], summary)
+    } else {
+        text.to_owned()
+    };
+    let text = whole.as_str();
     let mut fields = 0;
     let mut tokens = 0;
     let text = PASSWORD_IN_URL.replace_all(text, |c: &Captures| {
@@ -658,5 +731,79 @@ mod tests {
         ] {
             assert!(!is_secret_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn custom_fields_are_judged_by_their_names() {
+        let (entry, _) = clean(json!({
+            "_authToken": "HUNTER2",
+            "_session": {"password": "HUNTER2", "id": 7},
+            "request": {"url": "http://a/", "_apiKey": "HUNTER2",
+                "postData": {"text": "", "_secret": "HUNTER2"}},
+            "response": {"_token": ["HUNTER2"], "content": {"size": 3, "_password": "HUNTER2"}}}));
+        assert!(!entry.to_string().contains("HUNTER2"), "{entry}");
+        assert_eq!(entry["_session"]["id"], 7);
+        assert_eq!(entry["response"]["content"]["size"], 3);
+        let har = json!({"log": {"_accessToken": "HUNTER2", "version": "1.2", "entries": []}});
+        let capture = Capture::parse(har.to_string().as_bytes()).unwrap();
+        let text = String::from_utf8(sanitized_har(&capture, &[], false).0).unwrap();
+        assert!(!text.contains("HUNTER2") && text.contains("1.2"), "{text}");
+    }
+
+    #[test]
+    fn hides_all_of_a_secret_with_punctuation() {
+        for secret in [
+            "hunt'er2",
+            "hunt;er2",
+            "hunt<er2",
+            "hunt>er2",
+            "hunt\"er2",
+            "hunt\\er2",
+            "hunt er2",
+        ] {
+            let (entry, _) = clean(json!({
+                "request": {"url": format!("https://a.test/?password={secret}&page=2"),
+                    "headers": [{"name": "Referer", "value": format!("https://a.test/?token={secret}")}],
+                    "postData": {"mimeType": "application/x-www-form-urlencoded; charset=UTF-8",
+                        "text": format!("user=bob&password={secret}&city=Oslo")}},
+                "response": {"redirectURL": format!("/next?code={secret}#top")}}));
+            let text = entry.to_string();
+            assert!(!text.contains("er2"), "{secret}: {text}");
+            for kept in ["page=2", "user=bob", "city=Oslo", "#top"] {
+                assert!(text.contains(kept), "{kept}: {text}");
+            }
+        }
+        // Also without being told what it is.
+        assert_eq!(
+            clean_text("a=1&password=hunt'er2&b=2"),
+            "a=1&password=[REDACTED]&b=2"
+        );
+        assert_eq!(clean_text("a=1;token=abc9;b=2"), "a=1;token=[REDACTED]");
+        assert_eq!(clean_text("password=a#b&c=1"), "password=[REDACTED]&c=1");
+    }
+
+    #[test]
+    fn handles_labelled_values() {
+        assert_eq!(
+            clean_text(r#"{"key":"password","value":"hunter2"}"#),
+            r#"{"key":"password","value":"[REDACTED]"}"#
+        );
+        assert_eq!(
+            clean_text(r#"{"Name":"api_key","Value":{"a":"x"}}"#),
+            r#"{"Name":"api_key","Value":{"a":"[REDACTED]"}}"#
+        );
+        assert_eq!(
+            clean_text(r#"{"key":"theme","value":"dark"}"#),
+            r#"{"key":"theme","value":"dark"}"#
+        );
+        // This key is not a label but the secret itself.
+        assert!(!clean_text(r#"{"key":"AIzaSy12345","value":"x"}"#).contains("AIza"));
+        assert!(!clean_text(r#"{"key":"abcdef"}"#).contains("abcdef"));
+    }
+
+    #[test]
+    fn half_an_emoji_does_not_weaken_redaction() {
+        let text = r#"{"cut":"\ud83d","list":[{"name":"password","value":"hunter2"}]}"#;
+        assert!(!clean_text(text).contains("hunter2"));
     }
 }
