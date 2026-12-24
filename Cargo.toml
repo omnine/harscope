@@ -1,6 +1,6 @@
 [package]
 name = "harscope"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Offline desktop viewer for HAR captures, with a Fiddler-style workflow"
 license = "MIT"
